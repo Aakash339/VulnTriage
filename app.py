@@ -23,6 +23,10 @@ from agents.compatibility_agent import analyze_compatibility
 from agents.compatibility_test_agent import run_compatibility_tests
 from orchestrator import run_vulntriage
 from reports.report_generator import generate_csv_report
+from services.project_archive import ProjectArchive
+from services.github_repository import (
+    GitHubRepositoryError, GitHubRepositoryService, RepositorySnapshot, parse_repository_url,
+)
 
 
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
@@ -60,6 +64,8 @@ def _upload_identity(uploaded) -> str | None:
     """Identify uploaded projects by content so same-name archives cannot collide."""
     if uploaded is None:
         return None
+    if isinstance(uploaded, ProjectArchive):
+        return uploaded.scan_identity
     return hashlib.sha256(uploaded.getvalue()).hexdigest()
 
 
@@ -133,6 +139,8 @@ def _safe_member_target(destination: Path, member_name: str) -> Path:
 
 def _extract_project_zip(archive_bytes: bytes, destination: Path) -> Path:
     """Safely extract a bounded ZIP and return the likely project root."""
+    if len(archive_bytes) > MAX_UPLOAD_BYTES:
+        raise ArchiveValidationError("The ZIP exceeds the 100 MB archive limit.")
     destination = destination.resolve()
     try:
         archive = zipfile.ZipFile(io.BytesIO(archive_bytes))
@@ -222,6 +230,18 @@ def _extract_project_zip(archive_bytes: bytes, destination: Path) -> Path:
         raise ArchiveValidationError("The ZIP is corrupt or cannot be extracted.") from error
 
     return _find_project_root(destination)
+
+
+def _extract_scan_archive(archive, destination: Path) -> Path:
+    """Extract either source through the same validation path."""
+    root = _extract_project_zip(archive.getvalue(), destination)
+    if isinstance(archive, ProjectArchive) and archive.provenance.source == "github":
+        # GitHub wraps the snapshot in one generated directory. Keep all sibling
+        # projects inside that directory, with paths relative to the repository.
+        entries = list(destination.iterdir())
+        if len(entries) == 1 and entries[0].is_dir():
+            root = _find_project_root(entries[0])
+    return root
 
 
 def _find_project_root(extraction_root: Path) -> Path:
@@ -1128,7 +1148,7 @@ def _run_selected_compatibility_check(data: dict, uploaded, package: str, ecosys
 
     try:
         with tempfile.TemporaryDirectory(prefix="vulntriage-selected-check-") as temporary_dir:
-            project_root = _extract_project_zip(uploaded.getvalue(), Path(temporary_dir))
+            project_root = _extract_scan_archive(uploaded, Path(temporary_dir))
             try:
                 results = run_compatibility_tests(
                     str(project_root),
@@ -1251,7 +1271,7 @@ def _render_remediation_compatibility(data: dict | None) -> None:
                 if run_check and selected_version is not None:
                     try:
                         updated_data = _run_selected_compatibility_check(
-                            data, st.session_state.get("soc_uploaded_project"),
+                            data, st.session_state.get("soc_scan_archive") or st.session_state.get("soc_uploaded_project"),
                             package, ecosystem, selected_version,
                         )
                     except ValueError as error:
@@ -1496,6 +1516,182 @@ def _navigation_section(value: str) -> str:
     return value if value in allowed else "overview"
 
 
+def _github_scan_archive(url: str, branch: str | None = None) -> ProjectArchive:
+    """Fetch a pinned snapshot for the shared scan path; no UI controls here."""
+    from services.github_repository import GitHubRepositoryService
+
+    with GitHubRepositoryService() as service:
+        return ProjectArchive.from_github_snapshot(service.fetch_snapshot(url, branch))
+
+
+def _github_error_message(error: Exception) -> str:
+    """Translate service errors into safe, actionable dashboard messages."""
+    if not isinstance(error, GitHubRepositoryError):
+        return "GitHub could not be reached or returned an unexpected response. Please retry."
+    message = str(error)
+    stage = {"branch_resolution": "Branch resolution", "archive_download": "Archive download"}.get(error.stage, "GitHub request")
+    if error.kind == "primary_rate_limit":
+        return f"{stage}: GitHub's primary API rate limit was reached. Try again after the limit resets."
+    if error.kind == "secondary_rate_limit":
+        return f"{stage}: GitHub reported a secondary rate limit. Wait before retrying."
+    if error.kind == "http_429":
+        return f"{stage}: GitHub returned HTTP 429 without confirming the primary limit. Wait before retrying."
+    if error.kind == "forbidden":
+        return f"{stage}: GitHub forbade the request or the resource is inaccessible."
+    if error.kind == "network" and error.stage:
+        return f"{stage}: The GitHub request timed out or failed. Check your connection and retry."
+    if "empty" in message or "no branches" in message or "HTTP 409" in message:
+        return "This repository is empty or has no available branches."
+    if "rate limit" in message:
+        return "GitHub's public API rate limit was reached. Try again later."
+    if "not public or metadata" in message:
+        return "Only public repositories with valid metadata are supported."
+    if "unavailable" in message or "not public" in message:
+        return "The repository or branch is unavailable. Check the name and ensure it is public."
+    if "size" in message or "length" in message:
+        return "The GitHub archive or response exceeds the allowed size or has an invalid size."
+    if "time limit" in message or "contact GitHub" in message or "connection" in message:
+        return "The GitHub request timed out or failed. Check your connection and retry."
+    if "HTTPS GitHub" in message or "Invalid GitHub owner" in message:
+        return "Enter a valid HTTPS GitHub repository URL, such as https://github.com/owner/repository."
+    if "branch" in message:
+        return "The selected branch is invalid or unavailable. Reload the repository."
+    if "ZIP" in message or "redirect" in message:
+        return "GitHub returned an invalid or unsafe archive. The scan was not started."
+    return "GitHub could not provide a valid repository snapshot. Please retry."
+
+
+def _remember_source_control(widget_key: str, stored_key: str) -> None:
+    st.session_state[stored_key] = st.session_state.get(widget_key)
+    if st.session_state.get("soc_scan_status") == "failed":
+        st.session_state.pop("vulntriage_error", None)
+        st.session_state["soc_scan_status"] = "ready"
+
+
+def _github_url_changed() -> None:
+    _remember_source_control("soc-github-url-widget", "soc_github_url")
+    for key in ("soc_github_loaded", "soc_github_branch", "soc-github-branch-widget"):
+        st.session_state.pop(key, None)
+    if st.session_state.get("soc_scan_status") == "failed":
+        st.session_state.pop("vulntriage_error", None)
+        st.session_state["soc_scan_status"] = "ready"
+
+
+def _load_github_repository(url: str):
+    ref = parse_repository_url(url)
+    with GitHubRepositoryService() as service:
+        metadata = service.get_metadata(ref)
+        branches = service.list_branches(ref)
+    if not branches:
+        raise GitHubRepositoryError("The repository is empty or has no branches.")
+    # The default can disappear between the metadata and branch requests.
+    if metadata.default_branch not in branches:
+        raise GitHubRepositoryError("The default branch is unavailable. Reload the repository.")
+    return metadata, branches
+
+
+def _download_loaded_github(loaded: dict, url: str, branch: str, progress) -> ProjectArchive:
+    if not isinstance(loaded, dict) or loaded.get("url") != url or branch not in loaded.get("branches", []):
+        raise GitHubRepositoryError("Reload the repository and select an available branch.")
+    metadata = loaded["metadata"]
+    if parse_repository_url(url) != metadata.repository:
+        raise GitHubRepositoryError("Reload the repository and select an available branch.")
+    with GitHubRepositoryService() as service:
+        progress.progress(5, text="Resolving the selected GitHub branch")
+        sha = service.resolve_branch(metadata.repository, branch)
+        progress.progress(10, text="Downloading the pinned GitHub archive")
+        archive = service.download_archive(metadata.repository, sha)
+    progress.progress(100, text="GitHub snapshot downloaded")
+    return ProjectArchive.from_github_snapshot(RepositorySnapshot(metadata, branch, sha, archive))
+
+
+def _render_github_source():
+    """Render controls only. Network requests occur on explicit button clicks."""
+    url = st.text_input(
+        "GitHub repository URL", value=st.session_state.get("soc_github_url", "") or "",
+        placeholder="https://github.com/owner/repository", key="soc-github-url-widget",
+        on_change=_github_url_changed,
+    )
+    if st.button("Load Repository", disabled=not bool(url), key="soc-github-load"):
+        for key in ("soc_github_loaded", "soc_github_branch", "soc-github-branch-widget"):
+            st.session_state.pop(key, None)
+        try:
+            with st.spinner("Loading public repository metadata and branches…"):
+                metadata, branches = _load_github_repository(url)
+            st.session_state["soc_github_loaded"] = {"url": url, "metadata": metadata, "branches": branches}
+            st.session_state["soc_github_branch"] = metadata.default_branch
+        except Exception as error:
+            st.error(_github_error_message(error))
+    loaded = st.session_state.get("soc_github_loaded")
+    if not isinstance(loaded, dict) or loaded.get("url") != url:
+        st.button("▶  Start Security Scan", type="primary", disabled=True, key="soc-github-scan-disabled")
+        return None, False
+    metadata, branches = loaded["metadata"], loaded["branches"]
+    st.caption(f"Repository · {metadata.repository.full_name} · Public")
+    selected = st.session_state.get("soc_github_branch", metadata.default_branch)
+    if selected not in branches:
+        selected = metadata.default_branch
+    branch = st.selectbox(
+        "Branch", branches, index=branches.index(selected), key="soc-github-branch-widget",
+        on_change=_remember_source_control, args=("soc-github-branch-widget", "soc_github_branch"),
+    )
+    clicked = st.button("▶  Start Security Scan", type="primary", key="soc-github-scan")
+    return (loaded, url, branch), clicked
+
+
+def _render_scan_provenance(provenance) -> None:
+    if not provenance:
+        return
+    if provenance.source == "github":
+        st.caption("Completed scan source · GitHub Repository")
+        st.write(f"Repository: {provenance.name}")
+        st.write(f"Repository URL: {provenance.repository_url}")
+        st.text(f"Branch: {provenance.branch}")
+        st.code(provenance.commit_sha, language=None)
+    else:
+        st.caption(f"Completed scan source · Upload ZIP · {provenance.name}")
+
+
+def _selected_scan_identity(source: str, uploaded, state) -> str | None:
+    if source == "Upload ZIP":
+        return _upload_identity(uploaded)
+    loaded = state.get("soc_github_loaded")
+    branch = state.get("soc_github_branch")
+    archive = state.get("soc_scan_archive")
+    if (not isinstance(loaded, dict) or loaded.get("url") != state.get("soc_github_url")
+            or branch not in loaded.get("branches", []) or not isinstance(archive, ProjectArchive)):
+        return None
+    p = archive.provenance
+    if (loaded.get("scan_identity") != archive.scan_identity or p.source != "github"
+            or p.repository_url != f"https://github.com/{loaded['metadata'].repository.full_name}"
+            or p.branch != branch):
+        return None
+    return archive.scan_identity
+
+
+def _clear_completed_scan() -> None:
+    for key in ("vulntriage_findings", "vulntriage_upload", "soc_scan_data", "soc_scan_archive",
+                "soc_pipeline_statuses", "vulntriage_error"):
+        st.session_state.pop(key, None)
+
+
+def _start_github_scan(loaded, url, branch) -> None:
+    st.session_state["soc_scan_status"] = "scanning"
+    try:
+        with st.container(border=True):
+            progress = st.progress(0, text="Preparing GitHub snapshot")
+            archive = _download_loaded_github(loaded, url, branch, progress)
+            progress.progress(100, text="Archive ready for validation")
+        _scan_or_reuse(archive, archive.scan_identity)
+        if _cached_scan_matches(archive.scan_identity):
+            loaded["scan_identity"] = archive.scan_identity
+            st.session_state["soc_github_loaded"] = loaded
+    except Exception as error:
+        _clear_completed_scan()
+        st.session_state["soc_scan_status"] = "failed"
+        st.session_state["vulntriage_error"] = _github_error_message(error)
+
+
 def _scan_with_progress(uploaded, upload_identity) -> None:
     statuses = {stage: "pending" for stage, _ in _PIPELINE_STAGES}
     optional_stages = (
@@ -1528,12 +1724,14 @@ def _scan_with_progress(uploaded, upload_identity) -> None:
 
         redraw()
         try:
-            archive_bytes = uploaded.getvalue()
+            archive = uploaded if isinstance(uploaded, ProjectArchive) else ProjectArchive.from_upload(uploaded)
+            if isinstance(uploaded, ProjectArchive) and archive.scan_identity != upload_identity:
+                raise ArchiveValidationError("The archive does not match the requested scan identity.")
             with tempfile.TemporaryDirectory(prefix="vulntriage-") as temporary_dir:
                 current_stage = "extraction"
                 statuses[current_stage] = "running"
                 redraw()
-                project_root = _extract_project_zip(archive_bytes, Path(temporary_dir))
+                project_root = _extract_scan_archive(archive, Path(temporary_dir))
                 statuses[current_stage] = "completed"
                 progress_bar.progress(10, text="Project extraction complete")
                 redraw()
@@ -1600,6 +1798,8 @@ def _scan_with_progress(uploaded, upload_identity) -> None:
                         analysis_status["error"] = f"{error.__class__.__name__}: {detail[:240]}"
                     stage_message = f"{label} complete" if analysis_status["status"] == "completed" else f"{label} failed"
                     progress_bar.progress(68 + (index * 8), text=stage_message)
+            data["archive_provenance"] = archive.provenance
+            st.session_state["soc_scan_archive"] = archive
             st.session_state["vulntriage_findings"] = findings
             st.session_state["vulntriage_upload"] = upload_identity
             st.session_state["soc_scan_data"] = data
@@ -1621,8 +1821,13 @@ def _scan_with_progress(uploaded, upload_identity) -> None:
             statuses[current_stage] = "failed"
             st.session_state["soc_pipeline_statuses"] = statuses
             st.session_state["soc_scan_status"] = "failed"
-            st.session_state["vulntriage_error"] = f"The scan could not be completed: {error}"
-            st.session_state.pop("vulntriage_findings", None)
+            st.session_state["vulntriage_error"] = (
+                "The repository archive could not be safely scanned. Check the archive and retry."
+                if isinstance(uploaded, ProjectArchive) and uploaded.provenance.source == "github"
+                else f"The scan could not be completed: {error}"
+            )
+            for key in ("vulntriage_findings", "vulntriage_upload", "soc_scan_data", "soc_scan_archive"):
+                st.session_state.pop(key, None)
             progress_bar.progress(0, text=f"{dict(_PIPELINE_STAGES)[current_stage]} failed")
             redraw()
 
@@ -1638,6 +1843,8 @@ def _cached_scan_matches(upload_identity: str | None, session_state=None) -> boo
 
 def _scan_or_reuse(uploaded, upload_identity: str) -> bool:
     """Reuse a completed content-identical scan; otherwise start a fresh scan."""
+    if _upload_identity(uploaded) != upload_identity:
+        raise ArchiveValidationError("The archive does not match the requested scan identity.")
     if _cached_scan_matches(upload_identity):
         st.session_state["soc_scan_upload"] = upload_identity
         st.session_state["soc_scan_status"] = "completed"
@@ -1652,45 +1859,55 @@ def main() -> None:
     _render_theme()
     active_section = _navigation_section(_render_sidebar())
     uploaded = st.session_state.get("soc_uploaded_project")
+    source = st.session_state.get("soc_project_source", "Upload ZIP")
     scan_button = False
 
     if active_section == "overview":
         st.markdown('<div class="soc-brand">VulnTriage</div><div class="soc-subbrand">Dependency Vulnerability Triage Agent</div>', unsafe_allow_html=True)
         st.write("Security operations console for dependency exposure, reachability signals, and remediation triage.")
-        uploaded_from_widget = st.file_uploader(
-            "Load Python, npm or Java project archive",
-            type=["zip"],
-            help="Supports requirements.txt, npm package.json/package-lock.json, Maven pom.xml and Gradle manifests/lockfiles.",
-            key="soc-upload-widget",
-            on_change=_remember_uploaded_project,
+        sources = ("Upload ZIP", "GitHub Repository")
+        source = st.radio(
+            "Project source", sources, index=sources.index(source) if source in sources else 0,
+            horizontal=True, key="soc-source-widget", on_change=_remember_source_control,
+            args=("soc-source-widget", "soc_project_source"),
         )
-        if uploaded_from_widget is not None:
-            st.session_state["soc_uploaded_project"] = uploaded_from_widget
-        uploaded = st.session_state.get("soc_uploaded_project")
-        if uploaded is not None and uploaded_from_widget is None:
-            retained_col, clear_col = st.columns([3, 1])
-            retained_col.caption(f"Selected project retained for this session: **{html.escape(uploaded.name)}**")
-            if clear_col.button("Clear project", key="soc-clear-retained-upload"):
-                st.session_state.pop("soc_uploaded_project", None)
-                uploaded = None
-        upload_identity = _upload_identity(uploaded)
-        if uploaded is not None and uploaded.size > MAX_UPLOAD_BYTES:
-            st.error("The ZIP exceeds the 100 MB upload limit. Please provide a smaller archive.")
-        scan_button = st.button(
-            "▶  Start Security Scan", type="primary",
-            disabled=(uploaded is None or uploaded.size > MAX_UPLOAD_BYTES),
-            use_container_width=False,
-        )
+        st.session_state["soc_project_source"] = source
         topbar_slot = st.empty()
-        if scan_button and uploaded is not None:
-            st.session_state["soc_scan_status"] = "scanning"
-            st.session_state["soc_scan_project"] = uploaded.name
-            st.session_state["soc_scan_upload"] = upload_identity
-            _render_topbar("scanning", uploaded.name, topbar_slot)
-            _scan_or_reuse(uploaded, upload_identity)
-    else:
-        upload_identity = _upload_identity(uploaded)
+        if source == "Upload ZIP":
+            uploaded_from_widget = st.file_uploader(
+                "Load Python, npm or Java project archive", type=["zip"],
+                help="Supports requirements.txt, npm package.json/package-lock.json, Maven pom.xml and Gradle manifests/lockfiles.",
+                key="soc-upload-widget", on_change=_remember_uploaded_project,
+            )
+            if uploaded_from_widget is not None:
+                st.session_state["soc_uploaded_project"] = uploaded_from_widget
+            uploaded = st.session_state.get("soc_uploaded_project")
+            if uploaded is not None and uploaded_from_widget is None:
+                retained_col, clear_col = st.columns([3, 1])
+                retained_col.caption(f"Selected project retained for this session: **{html.escape(uploaded.name)}**")
+                if clear_col.button("Clear project", key="soc-clear-retained-upload"):
+                    st.session_state.pop("soc_uploaded_project", None)
+                    uploaded = None
+            if uploaded is not None and uploaded.size > MAX_UPLOAD_BYTES:
+                st.error("The ZIP exceeds the 100 MB upload limit. Please provide a smaller archive.")
+            scan_button = st.button(
+                "▶  Start Security Scan", type="primary",
+                disabled=(uploaded is None or uploaded.size > MAX_UPLOAD_BYTES), use_container_width=False,
+            )
+            if scan_button and uploaded is not None:
+                identity = _upload_identity(uploaded)
+                st.session_state["soc_scan_status"] = "scanning"
+                st.session_state["soc_scan_project"] = uploaded.name
+                st.session_state["soc_scan_upload"] = identity
+                _render_topbar("scanning", uploaded.name, topbar_slot)
+                _scan_or_reuse(uploaded, identity)
+        else:
+            selection, scan_button = _render_github_source()
+            if scan_button and selection:
+                _render_topbar("scanning", selection[0]["metadata"].repository.full_name, topbar_slot)
+                _start_github_scan(*selection)
 
+    upload_identity = _selected_scan_identity(source, uploaded, st.session_state)
     matching_scan = (
         upload_identity is not None
         and st.session_state.get("vulntriage_upload") == upload_identity
@@ -1698,12 +1915,14 @@ def main() -> None:
     )
     findings = st.session_state.get("vulntriage_findings", []) if matching_scan else []
     scan_status = st.session_state.get("soc_scan_status", "ready" if uploaded else "idle")
-    if uploaded is not None and not matching_scan and st.session_state.get("soc_scan_upload") != upload_identity:
+    if not matching_scan and st.session_state.get("soc_scan_status") != "failed":
         scan_status = "ready"
     if active_section == "overview":
         _render_topbar(
             scan_status,
-            uploaded.name if uploaded else st.session_state.get("soc_scan_project", ""),
+            (uploaded.name if source == "Upload ZIP" and uploaded else
+             st.session_state.get("soc_github_loaded", {}).get("metadata").repository.full_name
+             if source == "GitHub Repository" and st.session_state.get("soc_github_loaded") else ""),
             topbar_slot,
         )
     if st.session_state.get("vulntriage_error") and st.session_state.get("soc_scan_status") == "failed":
@@ -1718,12 +1937,15 @@ def main() -> None:
     reachability = data.get("reachability", []) if isinstance(data, dict) else []
     coverage = data.get("coverage", {}) if isinstance(data, dict) else {}
     if matching_scan:
+        _render_scan_provenance(data.get("archive_provenance"))
         _display_coverage_notice(coverage, len(vulnerabilities))
+        if source == "GitHub Repository" and coverage.get("status") == "NO_SUPPORTED_DEPENDENCIES":
+            st.info("No supported dependency manifests or dependencies were detected in this repository snapshot.")
 
     if active_section == "overview":
         _render_overview(findings, dependencies, statuses, matching_scan, scan_button)
         if not matching_scan:
-            st.info("Upload a project ZIP and start a scan to populate findings, analytics, inventory, and reports.")
+            st.info("Select a project source and start a scan to populate findings, analytics, inventory, and reports.")
     elif active_section == "investigation":
         _render_queue(findings, vulnerabilities, reachability, matching_scan)
         _render_inventory(dependencies, matching_scan)
