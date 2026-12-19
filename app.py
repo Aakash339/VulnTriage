@@ -28,6 +28,7 @@ from reports.dependency_inventory import (
     STATUSES as RESOLUTION_STATUSES, inventory_rows, resolution_summary, filter_inventory, generate_inventory_csv,
 )
 from services.project_archive import ProjectArchive
+from services.patch_dashboard import render_patches
 from utils.python_manifests import PYTHON_MANIFESTS, is_requirements_file
 from utils.javascript_lockfiles import JS_LOCKS
 from services.github_repository import (
@@ -1520,7 +1521,7 @@ def _render_remediation_compatibility(data: dict | None) -> None:
                         st.error(str(error))
                     else:
                         st.session_state["soc_scan_data"] = updated_data
-                        st.success(f"Proposal {selected_decision.lower()} for {package}.")
+                        st.rerun()
             else:
                 st.caption("This proposal has a final decision. The decision cannot be overwritten in this MVP.")
 
@@ -1783,7 +1784,7 @@ def _selected_scan_identity(source: str, uploaded, state) -> str | None:
 
 
 def _clear_completed_scan() -> None:
-    for key in ("vulntriage_findings", "vulntriage_upload", "soc_scan_data", "soc_scan_archive",
+    for key in ("vulntriage_findings", "vulntriage_upload", "soc_scan_data", "soc_scan_archive", "soc_patch_workflow",
                 "soc_pipeline_statuses", "vulntriage_error"):
         st.session_state.pop(key, None)
 
@@ -1918,6 +1919,7 @@ def _scan_with_progress(uploaded, upload_identity) -> None:
                     stage_message = f"{label} complete" if analysis_status["status"] == "completed" else f"{label} failed"
                     progress_bar.progress(68 + (index * 8), text=stage_message)
             data["archive_provenance"] = archive.provenance
+            st.session_state.pop("soc_patch_workflow", None)
             st.session_state["soc_scan_archive"] = archive
             st.session_state["vulntriage_findings"] = findings
             st.session_state["vulntriage_upload"] = upload_identity
@@ -1945,7 +1947,7 @@ def _scan_with_progress(uploaded, upload_identity) -> None:
                 if isinstance(uploaded, ProjectArchive) and uploaded.provenance.source == "github"
                 else f"The scan could not be completed: {error}"
             )
-            for key in ("vulntriage_findings", "vulntriage_upload", "soc_scan_data", "soc_scan_archive"):
+            for key in ("vulntriage_findings", "vulntriage_upload", "soc_scan_data", "soc_scan_archive", "soc_patch_workflow"):
                 st.session_state.pop(key, None)
             progress_bar.progress(0, text=f"{dict(_PIPELINE_STAGES)[current_stage]} failed")
             redraw()
@@ -2076,10 +2078,13 @@ def main() -> None:
         _render_inventory(dependencies, matching_scan, coverage)
         _render_exposure(data, matching_scan)
         _render_remediation_compatibility(data if matching_scan else {})
+        render_patches(data, st.session_state.get("soc_scan_archive") if matching_scan else None, st.session_state)
     elif active_section == "reports":
         _render_reports(findings if matching_scan else [], matching_scan, reachability if matching_scan else [])
         _render_inventory_report(dependencies, coverage, matching_scan)
         _render_exposure_report(data, matching_scan)
+        render_patches(data, st.session_state.get("soc_scan_archive") if matching_scan else None,
+                       st.session_state, reports=True)
 
 
 if __name__ == "__main__":

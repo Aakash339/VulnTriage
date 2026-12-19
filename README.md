@@ -240,3 +240,31 @@ all requested advisory pages were retrieved. Potential exposure and indeterminat
 counts can overlap when different advisories have different outcomes. Retrieval
 does not imply a conclusive assessment or complete security coverage. Version
 resolution and version-specific OSV coverage remain separate.
+
+### Reviewed remediation patches
+
+After a scan, open **Intelligence & Analytics → Remediation Patches**. Select a
+version-specific finding and explicitly choose an OSV fixed-version candidate.
+Generate the patch to preview its unified diff. Validate it, then provide a
+self-reported reviewer identity to approve or reject it. Rejection requires a
+comment. Final decisions cannot be overwritten. **Reports → Approved Remediation
+Patches** lists authorized downloads for the current scan.
+
+Patch generation supports exact direct declarations in Python requirements files,
+static `pyproject.toml` dependency arrays and simple Poetry pins, and npm
+`package.json` dependencies, devDependencies and optionalDependencies. Ambiguous
+declarations, ranges, custom sources, peer dependencies, transitive-only entries,
+lockfile-only entries and unsupported syntax are excluded. A fix for one advisory
+may leave other vulnerabilities unresolved.
+
+Validation checks the exact snapshot, declaration, diff, file hashes and supported
+manifest syntax. Approval authorizes only that exact manifest patch. Reviews are
+session-local and reviewer identities are self-reported. Downloads are checked
+against the active scan and approval. Original archives and repositories remain
+unchanged. Generated lockfiles require separate developer-controlled regeneration.
+No package installation, dependency resolution, runtime compatibility or
+application regression testing is performed by patch validation. Complete
+vulnerability remediation remains unverified.
+
+For Linux CI, run the full pytest suite with symlink support to verify the
+environment-dependent symlink security test as well as portable path tests.

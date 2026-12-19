@@ -5,6 +5,19 @@ from typing import TypedDict, Literal
 ResolutionStatus = Literal["EXACT_PINNED", "LOCKFILE_RESOLVED", "RANGE_DECLARED", "UNRESOLVED"]
 
 
+class DeclarationProvenance(TypedDict):
+    name: str
+    ecosystem: str
+    manifest_path: str
+    section: str
+    declared_version: str
+    declaration: str
+    file_sha256: str
+    declaration_fingerprint: str
+    dependency_relationship: Literal["direct"]
+    source_unverified: bool
+
+
 # 1. Dependency Agent Output
 class DependencyResolution(TypedDict, total=False):
     resolution_status: ResolutionStatus
@@ -13,6 +26,8 @@ class DependencyResolution(TypedDict, total=False):
     resolution_source: str | None
     resolution_reason: str
     environment_marker: str
+    declarations: list[DeclarationProvenance]
+    dependency_relationship: str
 
 
 class Dependency(DependencyResolution):

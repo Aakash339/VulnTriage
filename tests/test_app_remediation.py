@@ -29,6 +29,7 @@ class RemediationDashboardTests(unittest.TestCase):
             markdown=Mock(), title=Mock(), caption=capture("text"), subheader=Mock(), write=capture("text"),
             info=capture("info"), warning=capture("warning"), error=capture("error"),
             success=capture("success"), code=capture("code"),
+            rerun=Mock(),
             expander=capture_expander,
             columns=lambda count: [nullcontext() for _ in range(count)],
             selectbox=lambda _label, options, **_kwargs: None,

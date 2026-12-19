@@ -1,0 +1,48 @@
+name: Linux regression tests
+
+on:
+  push:
+    branches:
+      - feature/remediation-patches
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install VulnTriage and test dependencies
+        run: python -m pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Require symlink security test to pass without skipping
+        run: |
+          python -m pytest -q tests/test_remediation_patch_agent.py::test_symlink_rejected --junitxml="$RUNNER_TEMP/symlink-test.xml"
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse(os.path.join(os.environ['RUNNER_TEMP'], 'symlink-test.xml')).getroot()
+          cases = list(root.iter('testcase'))
+          if len(cases) != 1 or cases[0].get('name') != 'test_symlink_rejected':
+              raise SystemExit('Expected exactly the symlink security test.')
+          if any(cases[0].find(tag) is not None for tag in ('skipped', 'failure', 'error')):
+              raise SystemExit('Symlink security test did not pass.')
+          PY
+
+      - name: Run complete test suite
+        run: python -m pytest -q

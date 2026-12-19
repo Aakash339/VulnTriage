@@ -12,6 +12,7 @@ from urllib.parse import unquote
 
 from packaging.requirements import InvalidRequirement, Requirement
 from utils.dependency_resolution import classify_version, lock_satisfies
+from utils.declaration_provenance import attach_declaration_provenance
 from utils.javascript_lockfiles import JS_LOCKS, read_js_lock, associate_js_locks
 from utils.python_manifests import (
     MAX_MANIFEST_BYTES, MAX_PYTHON_RECORDS, PYTHON_MANIFESTS, PYTHON_LOCKS,
@@ -603,6 +604,7 @@ def parse_dependencies(project_path: str, coverage: dict[str, Any] | None = None
         if previous is None or (dep.get("declared_version") and not previous.get("declared_version")):
             unique[key] = dep
     dependencies = sorted(unique.values(), key=lambda d: (d["ecosystem"], _identity(d)[1], d["version"], d["source_file"]))
+    attach_declaration_provenance(dependencies, manifests, root)
     if isinstance(coverage, dict):
         coverage["dependencies_detected"] = len(dependencies)
     return dependencies
