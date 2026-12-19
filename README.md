@@ -42,8 +42,8 @@ flowchart LR
 
 | Ecosystem | Dependency files | Current behavior and limits |
 |---|---|---|
-| Python / PyPI | `requirements.txt` | Reads requirement entries. Included `-r` and constraint files are not followed. Only versions accepted as queryable exact versions are sent to OSV; ranges and other unsupported values are not treated as exact installed versions. |
-| npm | `package.json`, `package-lock.json` | Reads declared sections and lockfile package records. Yarn, pnpm, and Bun formats are not supported. |
+| Python / PyPI | `requirements.txt`, `requirements-*.txt`, `requirements_*.txt`, `pyproject.toml`, `Pipfile`, `uv.lock`, `poetry.lock`, `Pipfile.lock` | Reads supported static declarations and lock entries. Included `-r` and constraint files are not followed. |
+| npm | `package.json`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml` | Reads supported static declarations and lock entries. Bun is unsupported. |
 | Maven | `pom.xml` | Reads top-level direct dependencies as `groupId:artifactId`. Simple properties declared in the same POM can be resolved; a `dependencyManagement` version is used only for a dependency that is actually declared. Management entries alone are not installed dependencies. Test and provided scopes are included. Parent-inherited and profile-activated dependencies and the full Maven transitive graph are not resolved. |
 | Gradle / Maven ecosystem | `build.gradle`, `build.gradle.kts`, `gradle.lockfile` | Recognizes common literal dependency declarations and lockfile records. Lockfiles can include resolved transitive dependencies. The parser does not evaluate scripts, variables, or arbitrary Gradle expressions; unresolved and dynamic versions are not guessed. |
 
@@ -158,12 +158,11 @@ python -m pip install pytest
 python -m pytest -q
 ```
 
-Latest recorded verification: **171 passed, 21 subtests passed**. Automated tests mock OSV requests with deterministic responses; they do not verify live OSV availability or current advisory contents.
+Automated tests mock OSV requests; they do not verify live OSV availability or current advisory contents.
 
 ## Known limitations
 
-- Python dependency extraction reads `requirements.txt`; it does not resolve Python dependency trees or other Python manifest and lockfile formats.
-- npm support does not include Yarn, pnpm, or Bun lockfiles.
+- Python and npm resolution uses static manifest and lockfile evidence, without running package managers. Unsupported sources, workspace associations and ambiguous versions may remain unresolved. Bun is unsupported.
 - Maven extraction focuses on declared direct dependencies and does not resolve the complete Maven dependency graph. Test and provided scopes are included.
 - Gradle parsing is intentionally limited to common literal declarations and lockfile records; build scripts are not evaluated.
 - Java reachability uses only the three curated mappings above. Other Java dependencies generally remain `UNKNOWN`.
@@ -177,3 +176,67 @@ Latest recorded verification: **171 passed, 21 subtests passed**. Automated test
 - Improve Maven and Gradle dependency resolution while keeping uploaded build scripts unexecuted.
 - Expand Java reachability mappings only when package-to-artifact ownership is well established.
 - Add deeper static usage analysis and broader integration checks against controlled fixtures.
+
+### JavaScript lockfile support
+
+Static analysis supports npm `package-lock.json` v1–v3, Yarn Classic's common v1
+syntax, Yarn Berry lock metadata versions 4–8, and pnpm lockfile major versions
+5, 6 and 9. pnpm importer records are matched within their project directories.
+Yarn workspace associations across directories, npm aliases, custom registries,
+patches and local/Git protocols are not resolved as public npm releases.
+Unsupported syntax, conflicting lockfiles and ambiguous declarations leave scan
+coverage incomplete. Lockfile versions describe repository evidence, not a
+verified production installation. No package manager is executed.
+
+### Dependency resolution and inventory reporting
+
+VulnTriage statically reads `requirements.txt`, `requirements-*.txt` and
+`requirements_*.txt`, `pyproject.toml`, `Pipfile`, `uv.lock`, `poetry.lock` and
+`Pipfile.lock`, npm `package.json` and `package-lock.json`, Yarn `yarn.lock`,
+`pnpm-lock.yaml`, Maven `pom.xml`, and Gradle build files and lockfiles.
+Support is limited to the declarations and lockfile structures the static parsers
+recognize. No package manager is run.
+
+`EXACT_PINNED` indicates an exact declaration, and `LOCKFILE_RESOLVED` indicates
+an exact lockfile version. `RANGE_DECLARED` indicates a constraint without a
+resolution, and `UNRESOLVED` covers missing, unsupported or conflicting evidence.
+Neither a pin nor a lockfile verifies a production installation.
+
+Overview shows version resolution coverage as the share of detected records with
+an exact pin or lockfile resolution. Successful OSV coverage is the share of
+detected records for which the OSV query succeeded. A resolved version may still
+have a failed query. Partial scans cannot establish that a project is secure.
+
+Intelligence & Analytics includes a filterable dependency inventory. Reports
+offers a separate CSV containing all detected records, including unresolved ones.
+The vulnerability CSV remains unchanged. Per-record OSV outcomes and dependency
+relationships are shown only when recorded; older sessions may show `UNKNOWN`.
+Spreadsheet formula prefixes in inventory exports are escaped.
+
+### Potential vulnerability exposure
+
+Intelligence & Analytics separately evaluates declared ranges against package-level
+OSV advisories. This does not resolve installed versions. Potential exposures do
+not change confirmed findings, severity totals, risk scores, reachability,
+remediation or approval. Reports provides a separate, formula-escaped CSV.
+
+The analyzer supports a conservative subset of PyPI PEP 440 constraints and
+stable numeric npm exact, caret and tilde constraints. Maven, Git ranges,
+unsupported selectors, local versions and ambiguous evidence remain unassessed
+or indeterminate. OSV requests omit the version and use bounded pagination.
+Package-level retrieval is limited to 100 distinct packages per scan.
+
+- `POTENTIAL_EXPOSURE` indicates an explicitly listed affected version satisfies
+  the constraint. The installed version remains unknown.
+- `NO_KNOWN_OVERLAP` indicates evaluated OSV evidence showed no overlap. It
+  cannot establish safety.
+- `INDETERMINATE` indicates insufficient or unsupported evidence, including
+  overlapping intervals without a published-version witness.
+- `NOT_ASSESSED` indicates an unsupported package, source or constraint.
+- `QUERY_FAILED` indicates failed or incomplete advisory retrieval.
+
+Completed retrieval coverage is the share of declared-range records for which
+all requested advisory pages were retrieved. Potential exposure and indeterminate
+counts can overlap when different advisories have different outcomes. Retrieval
+does not imply a conclusive assessment or complete security coverage. Version
+resolution and version-specific OSV coverage remain separate.

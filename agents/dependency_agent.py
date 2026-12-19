@@ -11,12 +11,18 @@ from typing import Any
 from urllib.parse import unquote
 
 from packaging.requirements import InvalidRequirement, Requirement
+from utils.dependency_resolution import classify_version, lock_satisfies
+from utils.javascript_lockfiles import JS_LOCKS, read_js_lock, associate_js_locks
+from utils.python_manifests import (
+    MAX_MANIFEST_BYTES, MAX_PYTHON_RECORDS, PYTHON_MANIFESTS, PYTHON_LOCKS,
+    is_requirements_file, read_python_manifest, associate_python_locks,
+)
 
 
 _IGNORED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", "target", "build", "dist"}
 _UNSUPPORTED_MANIFESTS = {
-    "pyproject.toml", "Pipfile", "Pipfile.lock", "poetry.lock", "uv.lock", "pdm.lock",
-    "yarn.lock", "pnpm-lock.yaml", "pnpm-lock.yml", "bun.lock", "bun.lockb",
+    "pdm.lock",
+    "pnpm-lock.yml", "bun.lock", "bun.lockb",
 }
 _NPM_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
 _GRADLE_CONFIGURATIONS = (
@@ -75,17 +81,28 @@ def _requirement_line(raw: str) -> tuple[str, str] | None:
 
 def _read_requirements(path: Path, root: Path, coverage: dict[str, Any] | None = None) -> list[dict[str, str]]:
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
+        with path.open("rb") as stream:
+            content = stream.read(MAX_MANIFEST_BYTES + 1)
+        if len(content) > MAX_MANIFEST_BYTES:
+            raise ValueError("Requirements file exceeds size limit")
+        lines = content.decode("utf-8").splitlines()
+        if len(lines) > MAX_PYTHON_RECORDS:
+            raise ValueError("Requirements file exceeds record limit")
+    except (OSError, UnicodeError, ValueError):
         _record_parse_failure(coverage)
         return []
     result = []
     had_parse_error = False
+    custom_source = any(re.match(r"^\s*(?:--(?:index-url|extra-index-url|find-links|no-index)\b|-[if](?:\s|=))", line)
+                        for line in lines)
     for line in lines:
         parsed = _requirement_line(line)
         if parsed:
             name, version = parsed
-            result.append(_dep(name, version, "PyPI", path, root))
+            record = _dep(name, version, "PyPI", path, root)
+            if custom_source or line.lstrip().startswith(("-e ", "--editable ")):
+                record["exposure_source_unverified"] = True
+            result.append(record)
         else:
             stripped = line.strip()
             is_directive = stripped.startswith(("-r ", "--requirement ", "-c ", "--constraint "))
@@ -121,8 +138,19 @@ def _maven_value(value: str, properties: dict[str, str]) -> str:
     """Resolve available simple POM properties, leaving unknown tokens intact."""
     token = re.compile(r"\$\{([^}]+)\}")
     resolved = value.strip()
-    for _ in range(max(1, len(properties) + 1)):
-        updated = token.sub(lambda match: properties.get(match.group(1), match.group(0)), resolved)
+    for _ in range(min(32, max(1, len(properties) + 1))):
+        if len(resolved) > 4096:
+            return ""  # Expansion exceeds the static parser's bound.
+        pieces, size, offset = [], 0, 0
+        for match in token.finditer(resolved):
+            literal = resolved[offset:match.start()]
+            replacement = properties.get(match.group(1), match.group(0))
+            size += len(literal) + len(replacement)
+            if size > 4096:
+                return ""
+            pieces.extend((literal, replacement))
+            offset = match.end()
+        updated = "".join(pieces) + resolved[offset:]
         if updated == resolved:
             break
         resolved = updated
@@ -147,7 +175,14 @@ def _maven_coordinate(dependency: ET.Element, properties: dict[str, str], root: 
 def _pom_dependencies(path: Path, root: Path, coverage: dict[str, Any] | None = None) -> list[dict[str, str]]:
     """Read direct POM dependencies; management entries only supply versions."""
     try:
-        document = ET.parse(path).getroot()
+        with path.open("rb") as stream:
+            content = stream.read(MAX_MANIFEST_BYTES + 1)
+        if len(content) > MAX_MANIFEST_BYTES:
+            raise ValueError("Oversized or unsupported POM")
+        # Reject DTDs, including UTF-16 encoded declarations, before parsing.
+        if b"\x00" in content or b"<!DOCTYPE" in content.upper():
+            raise ValueError("Unsupported POM encoding or DTD")
+        document = ET.fromstring(content)
     except (OSError, ET.ParseError, ValueError):
         _record_parse_failure(coverage)
         return []
@@ -247,8 +282,12 @@ def _gradle_coordinate(raw: str, path: Path, root: Path) -> dict[str, str] | Non
 
 def _gradle_declarations(path: Path, root: Path, coverage: dict[str, Any] | None = None) -> list[dict[str, str]]:
     try:
-        source = _strip_gradle_comments(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError):
+        with path.open("rb") as stream:
+            content = stream.read(MAX_MANIFEST_BYTES + 1)
+        if len(content) > MAX_MANIFEST_BYTES:
+            raise ValueError("Oversized Gradle file")
+        source = _strip_gradle_comments(content.decode("utf-8"))
+    except (OSError, UnicodeError, ValueError):
         _record_parse_failure(coverage)
         return []
     result = []
@@ -271,8 +310,12 @@ def _gradle_declarations(path: Path, root: Path, coverage: dict[str, Any] | None
 
 def _gradle_lock(path: Path, root: Path, coverage: dict[str, Any] | None = None) -> list[dict[str, str]]:
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
+        with path.open("rb") as stream:
+            content = stream.read(MAX_MANIFEST_BYTES + 1)
+        if len(content) > MAX_MANIFEST_BYTES:
+            raise ValueError("Oversized Gradle lockfile")
+        lines = content.decode("utf-8").splitlines()
+    except (OSError, UnicodeError, ValueError):
         _record_parse_failure(coverage)
         return []
     result = []
@@ -294,8 +337,12 @@ def _gradle_lock(path: Path, root: Path, coverage: dict[str, Any] | None = None)
 
 def _json(path: Path, coverage: dict[str, Any] | None = None) -> dict[str, Any] | None:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+        with path.open("rb") as stream:
+            content = stream.read(MAX_MANIFEST_BYTES + 1)
+        if len(content) > MAX_MANIFEST_BYTES:
+            raise ValueError("Manifest exceeds size limit")
+        value = json.loads(content.decode("utf-8"))
+    except (OSError, UnicodeError, ValueError, RecursionError):
         _record_parse_failure(coverage)
         return None
     if not isinstance(value, dict):
@@ -319,7 +366,10 @@ def _package_manifest(path: Path, root: Path, coverage: dict[str, Any] | None = 
             continue
         for name, version in values.items():
             if isinstance(name, str) and isinstance(version, str) and name.strip():
-                result.append(_dep(name, version, "npm", path, root))
+                record = _dep(name, version, "npm", path, root)
+                if (path.parent / ".npmrc").exists():
+                    record["exposure_source_unverified"] = True
+                result.append(record)
             else:
                 had_parse_error = True
     if had_parse_error:
@@ -341,23 +391,33 @@ def _npm_lock(path: Path, root: Path, coverage: dict[str, Any] | None = None) ->
             match = re.search(r"(?:^|/)node_modules/(.+)$", package_path.replace("\\", "/"))
             if not match:
                 continue
-            name = match.group(1)
+            name = match.group(1).split("/node_modules/")[-1]
             version = info.get("version")
             if isinstance(version, str) and version:
-                result.append(_dep(name, version, "npm", path, root))
+                record = _dep(name, version, "npm", path, root)
+                record["_lock_direct"] = package_path == f"node_modules/{name}"
+                resolved = info.get("resolved", "")
+                record["_external"] = (bool(info.get("link")) or bool(info.get("name") and info["name"] != name)
+                    or bool(resolved and (not isinstance(resolved, str) or not resolved.startswith("https://registry.npmjs.org/"))))
+                result.append(record)
         return result, True
     if lock_version == 1 and isinstance(data.get("dependencies"), dict):
-        def walk(tree: dict[str, Any]) -> None:
+        def walk(tree: dict[str, Any], direct: bool = False) -> None:
             for name, info in tree.items():
                 if not isinstance(info, dict):
                     continue
                 version = info.get("version")
                 if isinstance(version, str) and version:
-                    result.append(_dep(name, version, "npm", path, root))
+                    record = _dep(name, version, "npm", path, root)
+                    record["_lock_direct"] = direct
+                    resolved = info.get("resolved", "")
+                    record["_external"] = bool(resolved and (not isinstance(resolved, str)
+                        or not resolved.startswith("https://registry.npmjs.org/")))
+                    result.append(record)
                 children = info.get("dependencies")
                 if isinstance(children, dict):
                     walk(children)
-        walk(data["dependencies"])
+        walk(data["dependencies"], True)
         return result, True
     _record_parse_failure(coverage)
     return [], False
@@ -373,6 +433,57 @@ def _identity(dep: dict[str, str]) -> tuple[str, str, str]:
         # Python/npm punctuation normalization to groupId:artifactId.
         name = dep["name"].strip()
     return dep["ecosystem"], name, dep["version"]
+
+
+def _classify(record: dict, *, lock: bool = False) -> dict:
+    result = dict(record)
+    result.pop("_lock_direct", None)
+    external = result.pop("_external", False)
+    result.update(classify_version(result["ecosystem"], result["version"]))
+    if lock:
+        result["declared_version"] = ""
+        if result["resolution_status"] == "EXACT_PINNED":
+            result.update(resolution_status="LOCKFILE_RESOLVED", resolved_version=result["version"],
+                          resolution_source=result["source_file"],
+                          resolution_reason="Exact version recorded in lockfile; deployment is unverified.")
+    if external:
+        result["exposure_source_unverified"] = True
+        result.update(resolution_status="UNRESOLVED", resolved_version=None, resolution_source=None,
+                      resolution_reason="Non-registry or aliased dependency cannot be verified as public npm.")
+    return result
+
+
+def _associate_locks(declarations: list[dict], locks: list[dict], root: Path, *, npm: bool) -> list[dict]:
+    """Associate only same-directory, compatible, unambiguous direct lock entries."""
+    resolved = [_classify(record, lock=True) for record in locks]
+    by_scope: dict[tuple, list[int]] = {}
+    for index, record in enumerate(locks):
+        if not npm or record.get("_lock_direct", False):
+            key = (*_identity(record)[:2], Path(record["source_file"]).parent)
+            by_scope.setdefault(key, []).append(index)
+    remaining = []
+    for declaration in declarations:
+        scope = Path(declaration["source_file"]).parent
+        identity = _identity(declaration)[:2]
+        candidates = by_scope.get((*identity, scope), [])
+        versions = {locks[i]["version"] for i in candidates
+                    if resolved[i]["resolution_status"] == "LOCKFILE_RESOLVED"}
+        compatible = [i for i in candidates if resolved[i]["resolution_status"] == "LOCKFILE_RESOLVED"
+                      and lock_satisfies(declaration["ecosystem"], declaration["version"], locks[i]["version"])]
+        if len(versions) == 1 and compatible:
+            index = compatible[0]
+            record = dict(resolved[index])
+            record["declared_version"] = declaration["version"]
+            record["resolution_reason"] = "Matching same-project lockfile satisfies the declaration; deployment is unverified."
+            resolved[index] = record
+        else:
+            record = _classify(declaration)
+            if candidates:
+                record["resolution_reason"] = "Lockfile evidence is incompatible, invalid or ambiguous; declaration remains unverified."
+                record["resolution_status"] = "UNRESOLVED"
+            remaining.append(record)
+    # Standalone lock entries remain independently queryable, including transitives.
+    return remaining + resolved
 
 
 def parse_dependencies(project_path: str, coverage: dict[str, Any] | None = None) -> list[dict[str, str]]:
@@ -394,8 +505,8 @@ def parse_dependencies(project_path: str, coverage: dict[str, Any] | None = None
         dirs[:] = sorted(d for d in dirs if d not in _IGNORED_DIRS)
         base = Path(current)
         for filename in files:
-            if filename in {
-                "requirements.txt", "package.json", "package-lock.json", "pom.xml",
+            if is_requirements_file(filename) or filename in PYTHON_MANIFESTS or filename in JS_LOCKS or filename in {
+                "package.json", "package-lock.json", "pom.xml",
                 "build.gradle", "build.gradle.kts", "gradle.lockfile",
             }:
                 manifests.append(base / filename)
@@ -409,19 +520,35 @@ def parse_dependencies(project_path: str, coverage: dict[str, Any] | None = None
         _record_parse_failure(coverage)
 
     python_deps: list[dict[str, str]] = []
+    python_declarations: list[dict] = []
+    python_locks: list[dict] = []
     npm_declarations: list[dict[str, str]] = []
     npm_locks: list[tuple[Path, list[dict[str, str]], bool]] = []
+    js_locks: list[dict] = []
+    js_lock_paths: list[Path] = []
     maven_deps: list[dict[str, str]] = []
     gradle_declarations: list[dict[str, str]] = []
     gradle_locks: list[tuple[Path, list[dict[str, str]]]] = []
     for path in manifests:
-        if path.name == "requirements.txt":
+        if is_requirements_file(path.name):
             python_deps.extend(_read_requirements(path, root, coverage))
+        elif path.name in PYTHON_MANIFESTS:
+            try:
+                records = read_python_manifest(path, root)
+                (python_locks if path.name in PYTHON_LOCKS else python_declarations).extend(records)
+            except (OSError, ValueError, UnicodeError, RecursionError):
+                _record_parse_failure(coverage)
         elif path.name == "package.json":
             npm_declarations.extend(_package_manifest(path, root, coverage))
         elif path.name == "package-lock.json":
             deps, valid = _npm_lock(path, root, coverage)
             npm_locks.append((path, deps, valid))
+        elif path.name in JS_LOCKS:
+            js_lock_paths.append(path)
+            try:
+                js_locks.extend(read_js_lock(path, root))
+            except (OSError, ValueError, UnicodeError, RecursionError):
+                _record_parse_failure(coverage)
         elif path.name == "pom.xml":
             maven_deps.extend(_pom_dependencies(path, root, coverage))
         elif path.name in {"build.gradle", "build.gradle.kts"}:
@@ -429,54 +556,51 @@ def parse_dependencies(project_path: str, coverage: dict[str, Any] | None = None
         elif path.name == "gradle.lockfile":
             gradle_locks.append((path, _gradle_lock(path, root, coverage)))
 
-    # Apply the nearest lockfile to declarations in its directory subtree. Where it
-    # resolves a name, the lock value wins; otherwise retain the manifest declaration.
-    npm_result: list[dict[str, str]] = []
-    lock_entries: list[dict[str, str]] = []
-    for _, entries, valid in npm_locks:
-        if valid:
-            lock_entries.extend(entries)
-    for declaration in npm_declarations:
-        source_dir = (root / declaration["source_file"]).parent
-        relevant_locks = [x for x in npm_locks if x[2] and source_dir == (root / x[0].relative_to(root)).parent]
-        resolved = None
-        if relevant_locks:
-            lock_ids = {_identity(d)[:2]: d for d in relevant_locks[0][1]}
-            resolved = lock_ids.get(_identity(declaration)[:2])
-        if resolved:
-            npm_result.append(resolved)
-        else:
-            npm_result.append(declaration)
-    npm_result.extend(lock_entries)
-
-    # Gradle lock state records exact resolved versions for direct and
-    # transitive modules. When a declaration is present in the nearest lock,
-    # omit its declared version and let the lock entry represent it.
-    gradle_result: list[dict[str, str]] = []
-    lock_records = [record for _, records in gradle_locks for record in records]
-    for declaration in gradle_declarations:
-        declaration_dir = (root / declaration["source_file"]).parent
-        ancestor_locks = [
-            (lock_path, records)
-            for lock_path, records in gradle_locks
-            if lock_path.parent == declaration_dir or lock_path.parent in declaration_dir.parents
-        ]
-        if ancestor_locks:
-            nearest_lock_dir = max((lock_path.parent for lock_path, _ in ancestor_locks), key=lambda path: len(path.parts))
-            nearest_entries = [record for lock_path, records in ancestor_locks
-                               if lock_path.parent == nearest_lock_dir for record in records]
-            if any(_identity(record)[:2] == _identity(declaration)[:2] for record in nearest_entries):
-                continue
-        gradle_result.append(declaration)
-    gradle_result.extend(lock_records)
-
-    combined = python_deps + npm_result + maven_deps + gradle_result
-    unique: dict[tuple[str, str, str], dict[str, str]] = {}
+    manager_paths: dict[Path, set[str]] = {}
+    for path in js_lock_paths + [path for path, _, _ in npm_locks]:
+        manager_paths.setdefault(path.relative_to(root).parent, set()).add(path.name)
+    conflicting = {scope for scope, names in manager_paths.items() if len(names) > 1}
+    if conflicting:
+        _record_parse_failure(coverage)
+    js_scopes = {path.relative_to(root).parent for path in js_lock_paths}
+    js_declarations = [d for d in npm_declarations if any(
+        scope in (Path(d["source_file"]).parent, *Path(d["source_file"]).parent.parents) for scope in js_scopes)]
+    regular_declarations = [d for d in npm_declarations if d not in js_declarations]
+    regular_locks = [d for _, entries, valid in npm_locks if valid for d in entries]
+    npm_result = _associate_locks(regular_declarations, regular_locks, root, npm=True)
+    npm_result += associate_js_locks(js_declarations, js_locks, js_lock_paths, root)
+    # Conflicting package managers cannot establish a declaration's resolution.
+    for record in npm_result:
+        if Path(record["source_file"]).parent in conflicting:
+            record.update(resolution_status="UNRESOLVED", resolved_version=None, resolution_source=None,
+                          resolution_reason="Conflicting package-manager lockfiles.")
+    gradle_result = _associate_locks(gradle_declarations, [d for _, entries in gradle_locks for d in entries], root, npm=False)
+    restricted_python_scopes = {Path(d["source_file"]).parent for d in python_declarations
+                                if d.get("exposure_source_unverified")}
+    for record in python_locks:
+        if Path(record["source_file"]).parent in restricted_python_scopes:
+            record["exposure_source_unverified"] = True
+    combined = ([_classify(d) for d in python_deps + maven_deps] + npm_result + gradle_result
+                + associate_python_locks(python_declarations, python_locks))
+    # Source settings apply to lock entries as well as declarations. Preserve
+    # this restriction even when association replaces a manifest record.
+    restricted = {(d["ecosystem"], Path(d["source_file"]).parent) for d in python_deps + npm_declarations + python_declarations
+                  if d.get("exposure_source_unverified")}
+    unique: dict[tuple, dict] = {}
     for dep in combined:
-        key = _identity(dep)
+        scope_path = Path(dep["source_file"]).parent
+        npm_config = dep["ecosystem"] == "npm" and any(
+            (root / parent / ".npmrc").is_file() for parent in (scope_path, *scope_path.parents))
+        if (dep["ecosystem"], scope_path) in restricted or npm_config:
+            dep["exposure_source_unverified"] = True
+        # Keep distinct project scopes and conflicting declarations visible.
+        scope = ("" if dep["ecosystem"] == "PyPI" and is_requirements_file(Path(dep["source_file"]).name)
+                 else str(Path(dep["source_file"]).parent))
+        if dep["ecosystem"] == "PyPI" and dep.get("environment_marker"):
+            scope += "\0" + dep["environment_marker"]
+        key = (*_identity(dep), scope, dep["resolution_status"])
         previous = unique.get(key)
-        # Prefer lockfile provenance where equivalent entries were also declared.
-        if previous is None or dep["source_file"].endswith(("package-lock.json", "gradle.lockfile")):
+        if previous is None or (dep.get("declared_version") and not previous.get("declared_version")):
             unique[key] = dep
     dependencies = sorted(unique.values(), key=lambda d: (d["ecosystem"], _identity(d)[1], d["version"], d["source_file"]))
     if isinstance(coverage, dict):

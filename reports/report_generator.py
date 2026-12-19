@@ -4,6 +4,7 @@ import csv
 import io
 import re
 from collections.abc import Mapping
+from reports.dependency_inventory import _csv_safe
 
 
 _COLUMNS = (
@@ -53,7 +54,7 @@ def generate_csv_report(findings: list, reachability: list | None = None) -> byt
             row = [_csv_value(finding.get(key)) for _, key in _COLUMNS
                    if key not in {"reachability_evidence", "reachability_interpretation", "ecosystem"}]
             row.extend((evidence_value, _REACHABILITY_INTERPRETATIONS[status], _csv_value(finding.get("ecosystem"))))
-            writer.writerow(row)
+            writer.writerow([_csv_safe(value) for value in row])
     return output.getvalue().encode("utf-8")
 
 

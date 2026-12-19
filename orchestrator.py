@@ -6,6 +6,7 @@ from agents.dependency_agent import parse_dependencies
 from agents.vulnerability_agent import scan_vulnerabilities
 from agents.reachability_agent import check_reachability
 from agents.remediation_agent import generate_remediation
+from collections import Counter
 
 
 def run_vulntriage(
@@ -31,6 +32,11 @@ def run_vulntriage(
             "successfully_queried_dependencies": 0,
             "failed_queries": 0,
             "not_queried_dependencies": 0,
+            "incomplete_osv_responses": 0,
+            "exact_pinned_dependencies": 0,
+            "lockfile_resolved_dependencies": 0,
+            "range_declared_dependencies": 0,
+            "unresolved_dependencies": 0,
             "status": "UNKNOWN",
         })
 
@@ -49,6 +55,12 @@ def run_vulntriage(
     )
     if coverage is not None:
         coverage["dependencies_detected"] = len(dependencies)
+        counts = Counter(d.get("resolution_status") for d in dependencies if isinstance(d, dict))
+        for status, key in (("EXACT_PINNED", "exact_pinned_dependencies"),
+                            ("LOCKFILE_RESOLVED", "lockfile_resolved_dependencies"),
+                            ("RANGE_DECLARED", "range_declared_dependencies"),
+                            ("UNRESOLVED", "unresolved_dependencies")):
+            coverage[key] = counts[status]
     notify("dependencies", "completed", dependencies)
 
     # Step 2: Find known vulnerabilities
@@ -74,10 +86,12 @@ def run_vulntriage(
             and coverage["successfully_queried_dependencies"] == 0
             and coverage["not_queried_dependencies"] == 0
             and coverage["parsing_failures"] == 0
+            and coverage["incomplete_osv_responses"] == 0
         ):
             coverage["status"] = "ALL_OSV_QUERIES_FAILED"
         elif (
             coverage["parsing_failures"] > 0
+            or coverage["incomplete_osv_responses"] > 0
             or coverage["failed_queries"] > 0
             or coverage["not_queried_dependencies"] > 0
             or coverage["unsupported_manifests"] > 0

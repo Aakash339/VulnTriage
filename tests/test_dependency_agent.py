@@ -176,7 +176,10 @@ class DependencyAgentTests(unittest.TestCase):
 
     def test_34_exact_contract_fields(self):
         self.put("requirements.txt", "foo==1\n")
-        self.assertEqual(set(self.deps()[0]), {"name", "version", "ecosystem", "source_file"})
+        record = self.deps()[0]
+        self.assertEqual({key: record[key] for key in ("name", "version", "ecosystem", "source_file")},
+                         {"name": "foo", "version": "1", "ecosystem": "PyPI", "source_file": "requirements.txt"})
+        self.assertEqual(record["resolution_status"], "EXACT_PINNED")
 
     def test_35_requirement_multiple_constraints(self):
         self.put("requirements.txt", "foo>=1,<3\n")
@@ -188,7 +191,9 @@ class DependencyAgentTests(unittest.TestCase):
           <modelVersion>4.0.0</modelVersion><properties><spring.version>6.1.2</spring.version></properties>
           <dependencies><dependency><groupId>org.springframework</groupId><artifactId>spring-core</artifactId><version>${spring.version}</version></dependency></dependencies>
         </project>""")
-        self.assertEqual(self.deps("Maven"), [{"name": "org.springframework:spring-core", "version": "6.1.2", "ecosystem": "Maven", "source_file": "pom.xml"}])
+        record = self.deps("Maven")[0]
+        self.assertEqual({key: record[key] for key in ("name", "version", "ecosystem", "source_file")},
+                         {"name": "org.springframework:spring-core", "version": "6.1.2", "ecosystem": "Maven", "source_file": "pom.xml"})
 
     def test_37_dependency_management_applies_only_to_declared_dependencies(self):
         self.put("pom.xml", """<project><dependencyManagement><dependencies>
@@ -252,8 +257,11 @@ class DependencyAgentTests(unittest.TestCase):
         self.put("build.gradle", "dependencies {\n implementation 'g:direct:1.0'\n}\n")
         self.put("gradle.lockfile", "g:direct:1.2=compileClasspath,runtimeClasspath\ng:transitive:4.0=runtimeClasspath\n")
         result = self.deps("Maven")
-        self.assertEqual({(d["name"], d["version"]) for d in result}, {("g:direct", "1.2"), ("g:transitive", "4.0")})
-        self.assertTrue(all(d["source_file"] == "gradle.lockfile" for d in result))
+        self.assertEqual({(d["name"], d["version"]) for d in result},
+                         {("g:direct", "1.0"), ("g:direct", "1.2"), ("g:transitive", "4.0")})
+        declaration = next(d for d in result if d["version"] == "1.0")
+        self.assertEqual(declaration["resolution_status"], "UNRESOLVED")
+        self.assertTrue(all(d["source_file"] == "gradle.lockfile" for d in result if d["version"] != "1.0"))
 
     def test_45_mixed_python_npm_and_maven_project(self):
         self.put("requirements.txt", "requests==2.0\n")

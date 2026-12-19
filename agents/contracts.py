@@ -2,8 +2,20 @@
 from typing import TypedDict, Literal
 
 
+ResolutionStatus = Literal["EXACT_PINNED", "LOCKFILE_RESOLVED", "RANGE_DECLARED", "UNRESOLVED"]
+
+
 # 1. Dependency Agent Output
-class Dependency(TypedDict):
+class DependencyResolution(TypedDict, total=False):
+    resolution_status: ResolutionStatus
+    declared_version: str
+    resolved_version: str | None
+    resolution_source: str | None
+    resolution_reason: str
+    environment_marker: str
+
+
+class Dependency(DependencyResolution):
     name: str
     version: str
     ecosystem: Literal["PyPI", "npm", "Maven"]

@@ -71,7 +71,7 @@ class ScanCoverageTests(unittest.TestCase):
 
     def test_unsupported_manifest_prevents_a_false_complete_scan(self):
         self.write("requirements.txt", "requests==2.31.0\n")
-        self.write("pyproject.toml", "[project]\ndependencies = ['urllib3']\n")
+        self.write("pdm.lock", "# unsupported lockfile\n")
         _findings, coverage, query = self.run_scan([{"vulns": []}])
         self.assertEqual(query.call_count, 1)
         self.assertEqual(coverage["unsupported_manifests"], 1)

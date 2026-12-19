@@ -21,9 +21,15 @@ from agents.approval_agent import prepare_review_proposals, submit_review_decisi
 from agents.code_suggestion_agent import generate_code_suggestions
 from agents.compatibility_agent import analyze_compatibility
 from agents.compatibility_test_agent import run_compatibility_tests
+from agents.exposure_agent import analyze_exposure, LIMITATIONS as EXPOSURE_LIMITATIONS
 from orchestrator import run_vulntriage
 from reports.report_generator import generate_csv_report
+from reports.dependency_inventory import (
+    STATUSES as RESOLUTION_STATUSES, inventory_rows, resolution_summary, filter_inventory, generate_inventory_csv,
+)
 from services.project_archive import ProjectArchive
+from utils.python_manifests import PYTHON_MANIFESTS, is_requirements_file
+from utils.javascript_lockfiles import JS_LOCKS
 from services.github_repository import (
     GitHubRepositoryError, GitHubRepositoryService, RepositorySnapshot, parse_repository_url,
 )
@@ -35,7 +41,7 @@ MAX_ARCHIVE_FILES = 10_000
 MAX_SINGLE_FILE_BYTES = 100 * 1024 * 1024
 IGNORED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", "target", "build", "dist"}
 PROJECT_MANIFESTS = {
-    "requirements.txt", "package.json", "package-lock.json", "pom.xml",
+    "requirements.txt", "package.json", "package-lock.json", "pom.xml", *PYTHON_MANIFESTS, *JS_LOCKS,
     "build.gradle", "build.gradle.kts", "gradle.lockfile",
 }
 PRIORITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4, "UNKNOWN": 5}
@@ -69,7 +75,7 @@ def _upload_identity(uploaded) -> str | None:
     return hashlib.sha256(uploaded.getvalue()).hexdigest()
 
 
-def _coverage_notice(coverage, vulnerability_count: int) -> tuple[str, str]:
+def _coverage_notice(coverage, vulnerability_count: int, dependencies=None) -> tuple[str, str]:
     """Return concise, non-sensitive dashboard wording for scan coverage."""
     if not isinstance(coverage, dict):
         return "warning", "Scan coverage could not be determined; do not treat this scan as clean."
@@ -87,6 +93,7 @@ def _coverage_notice(coverage, vulnerability_count: int) -> tuple[str, str]:
     not_queried = count("not_queried_dependencies")
     parse_failures = count("parsing_failures")
     unsupported = count("unsupported_manifests")
+    incomplete_pages = count("incomplete_osv_responses")
 
     if status == "COMPLETE":
         message = f"Coverage complete: OSV successfully checked {queried} of {detected} detected dependencies."
@@ -100,16 +107,38 @@ def _coverage_notice(coverage, vulnerability_count: int) -> tuple[str, str]:
         return "warning", message
     if status == "ALL_OSV_QUERIES_FAILED":
         return "error", f"Incomplete scan: all {detected} dependency queries failed. No vulnerability conclusion is available."
+    ranges = count("range_declared_dependencies")
+    unresolved = count("unresolved_dependencies")
+    reasons = []
+    if ranges:
+        reasons.append(f"{ranges} unresolved version range(s)")
+    if unresolved:
+        reasons.append(f"{unresolved} unsupported, ambiguous or conflicting dependency record(s); see inventory reasons")
+    if isinstance(dependencies, list):
+        details = [str(d.get("resolution_reason", "")).casefold() for d in dependencies if isinstance(d, dict)]
+        if any("conflict" in reason or "incompatible" in reason for reason in details):
+            reasons.append("conflicting or incompatible lockfile evidence")
+        if any("local" in reason or "non-registry" in reason or "unsupported" in reason for reason in details):
+            reasons.append("unsupported or ambiguous dependency sources")
+    if parse_failures:
+        reasons.append(f"{parse_failures} malformed or conflicting manifest/lockfile or parsing failure(s)")
+    if unsupported:
+        reasons.append(f"{unsupported} unsupported manifest(s)")
+    if failed:
+        reasons.append(f"{failed} failed OSV request(s)")
+    if incomplete_pages:
+        reasons.append(f"{incomplete_pages} incomplete OSV response(s)")
     return (
         "warning",
         f"Partial scan: {detected} dependencies detected, {queried} queried successfully, {failed} OSV queries failed, "
-        f"{not_queried} not queried, {parse_failures} parsing failures, and {unsupported} unsupported manifests. "
-        "Findings may be incomplete.",
+        f"{not_queried} not queried, {parse_failures} parsing failures, and {unsupported} unsupported manifests. " +
+        ("Reasons include " + "; ".join(reasons) + ". " if reasons else "") +
+        "Findings may be incomplete; zero findings do not establish safety.",
     )
 
 
-def _display_coverage_notice(coverage, vulnerability_count: int) -> tuple[str, str]:
-    level, message = _coverage_notice(coverage, vulnerability_count)
+def _display_coverage_notice(coverage, vulnerability_count: int, dependencies=None) -> tuple[str, str]:
+    level, message = _coverage_notice(coverage, vulnerability_count, dependencies)
     getattr(st, level)(message)
     return level, message
 
@@ -249,7 +278,7 @@ def _find_project_root(extraction_root: Path) -> Path:
     candidates: list[Path] = []
     for current, directories, filenames in os.walk(extraction_root):
         directories[:] = [name for name in directories if name not in IGNORED_DIRS]
-        if PROJECT_MANIFESTS.intersection(filenames):
+        if PROJECT_MANIFESTS.intersection(filenames) or any(is_requirements_file(name) for name in filenames):
             candidates.append(Path(current))
     if len(candidates) == 1:
         return candidates[0]
@@ -897,7 +926,27 @@ def _render_overview(
                 st.info("Severity distribution appears after a completed scan.")
 
 
-def _render_inventory(dependencies: list[dict], scan_completed: bool) -> None:
+def _render_resolution_summary(dependencies, coverage, detailed=False) -> None:
+    summary = resolution_summary(dependencies, coverage)
+    with st.container(border=True):
+        st.subheader("Dependency resolution coverage")
+        columns = st.columns(3)
+        columns[0].metric("Detected records", summary["total"])
+        for column, key, label in ((columns[1], "version_coverage", "Version resolution"),
+                                   (columns[2], "osv_coverage", "Successful OSV coverage")):
+            value = summary[key]
+            column.metric(label, f"{value:.1f}%" if value is not None else "N/A")
+        st.caption("Version resolution counts exact pins and lockfile versions. OSV coverage counts successful queries. Neither verifies production installation.")
+        if detailed:
+            labels = {"EXACT_PINNED": "Exact declared pin", "LOCKFILE_RESOLVED": "Recorded in lockfile",
+                      "RANGE_DECLARED": "Range without a resolved version", "UNRESOLVED": "Missing, unsupported or conflicting evidence"}
+            for status in RESOLUTION_STATUSES:
+                count = summary["counts"][status]
+                st.markdown(f"**{labels[status]}** · {count}")
+                st.progress(count / summary["total"] if summary["total"] else 0.0)
+
+
+def _render_inventory(dependencies: list[dict], scan_completed: bool, coverage=None) -> None:
     with st.expander("Dependency inventory", expanded=False):
         if not scan_completed:
             st.info("Dependency inventory will appear after scanning a project.")
@@ -906,10 +955,16 @@ def _render_inventory(dependencies: list[dict], scan_completed: bool) -> None:
             st.info("No dependencies were returned by the supported manifest scanners for this project.")
             return
         st.caption(f"{len(dependencies)} dependency records extracted from supported manifest and lock files.")
-        rows = []
-        for dependency in dependencies:
-            if isinstance(dependency, dict):
-                rows.append({key: dependency.get(key, "") for key in ("name", "version", "ecosystem", "source_file")})
+        rows = inventory_rows(dependencies, coverage)
+        ecosystems = sorted({row["ecosystem"] for row in rows if row["ecosystem"]})
+        columns = st.columns(3)
+        selected_ecosystems = columns[0].multiselect("Inventory ecosystem", ecosystems, key="inventory-ecosystems")
+        selected_statuses = columns[1].multiselect("Resolution status", [*RESOLUTION_STATUSES, "UNKNOWN"], key="inventory-statuses")
+        search = columns[2].text_input("Search package name", key="inventory-search")
+        rows = filter_inventory(rows, selected_ecosystems, selected_statuses, search)
+        if not rows:
+            st.info("No dependency records match these inventory filters.")
+            return
         st.dataframe(rows, hide_index=True, use_container_width=True, height=min(440, 45 + 35 * len(rows)))
 
 
@@ -1501,6 +1556,64 @@ def _render_reports(findings: list[dict], scan_completed: bool, reachability_rec
         st.info("A complete CSV report will be available after a scan finishes.")
 
 
+def _render_inventory_report(dependencies, coverage, scan_completed) -> None:
+    st.subheader("Dependency inventory CSV")
+    st.caption("Exports all detected records, including unresolved dependencies, independently of inventory filters.")
+    if scan_completed and dependencies:
+        st.download_button("Export dependency inventory CSV", generate_inventory_csv(dependencies, coverage),
+                           file_name="vulntriage-dependency-inventory.csv", mime="text/csv")
+    elif scan_completed:
+        st.info("No dependency records are available to export.")
+    else:
+        st.info("The dependency inventory export becomes available after a scan.")
+
+
+def _render_exposure(data, scan_completed):
+    st.subheader("Potential Vulnerability Exposure")
+    st.caption("Declared ranges do not establish installed versions or confirmed vulnerabilities.")
+    if not scan_completed:
+        st.info("Exposure assessments will appear after a scan.")
+        return
+    if data.get("exposure_error"):
+        st.warning("Potential exposure analysis could not be completed.")
+        return
+    rows = data.get("potential_exposure", [])
+    if not isinstance(rows, list):
+        rows = []
+    deps = data.get("dependencies", [])
+    ranges = sum(isinstance(d, dict) and d.get("resolution_status") == "RANGE_DECLARED" for d in deps)
+    rows = [r for r in rows if isinstance(r, dict)]
+    identity = lambda r: (r.get("ecosystem"), r.get("package"), r.get("source_file"), r.get("declared_constraint"))
+    assessed = {identity(r) for r in rows if r.get("retrieval_complete")}
+    potential = {identity(r) for r in rows
+                 if r.get("status") == "POTENTIAL_EXPOSURE"}
+    uncertain = {identity(r) for r in rows if r.get("status") in ("INDETERMINATE", "NOT_ASSESSED", "QUERY_FAILED")}
+    cols = st.columns(4)
+    for col, label, count in zip(cols, ("Declared ranges", "Retrieval completed", "Potential exposure",
+                                         "Indeterminate / unavailable"),
+                                 (ranges, len(assessed), len(potential), len(uncertain))):
+        col.metric(label, count)
+    st.caption(f"Completed advisory retrieval for {100 * len(assessed) / ranges:.1f}% of declared ranges."
+               if ranges else "No declared ranges to assess.")
+    st.caption("Counts are per declared dependency. Potential exposure and indeterminate counts may overlap when advisories differ. "
+               "Completed retrieval does not imply a conclusive assessment or complete security coverage.")
+    st.caption(EXPOSURE_LIMITATIONS)
+    if rows:
+        st.dataframe(rows, hide_index=True, use_container_width=True)
+    else:
+        st.info("No potential exposure assessments are available for this scan.")
+
+
+def _render_exposure_report(data, scan_completed):
+    from reports.exposure_report import generate_exposure_csv
+    st.subheader("Potential exposure CSV")
+    if scan_completed and isinstance(data.get("potential_exposure"), list):
+        st.download_button("Export potential exposure CSV", generate_exposure_csv(data["potential_exposure"]),
+                           file_name="vulntriage-potential-exposure.csv", mime="text/csv")
+    else:
+        st.info("Potential exposure export becomes available after a scan.")
+
+
 def _remember_uploaded_project() -> None:
     """Keep the selected ZIP available while the user visits other sections."""
     uploaded = st.session_state.get("soc-upload-widget")
@@ -1762,6 +1875,12 @@ def _scan_with_progress(uploaded, upload_identity) -> None:
                     str(project_root), progress_callback=on_progress, coverage=coverage,
                 )
                 data["coverage"] = coverage
+                try:
+                    progress_bar.progress(60, text="Potential exposure analysis in progress")
+                    data["potential_exposure"] = analyze_exposure(data["dependencies"])
+                except Exception:
+                    data["potential_exposure"] = []
+                    data["exposure_error"] = True
 
                 # Run source-dependent analysis before TemporaryDirectory cleanup.
                 # Each stage is optional: preserve the existing scan result if one fails.
@@ -1938,22 +2057,29 @@ def main() -> None:
     coverage = data.get("coverage", {}) if isinstance(data, dict) else {}
     if matching_scan:
         _render_scan_provenance(data.get("archive_provenance"))
-        _display_coverage_notice(coverage, len(vulnerabilities))
+        _display_coverage_notice(coverage, len(vulnerabilities), dependencies)
         if source == "GitHub Repository" and coverage.get("status") == "NO_SUPPORTED_DEPENDENCIES":
             st.info("No supported dependency manifests or dependencies were detected in this repository snapshot.")
 
     if active_section == "overview":
         _render_overview(findings, dependencies, statuses, matching_scan, scan_button)
+        if matching_scan:
+            _render_resolution_summary(dependencies, coverage)
         if not matching_scan:
             st.info("Select a project source and start a scan to populate findings, analytics, inventory, and reports.")
     elif active_section == "investigation":
         _render_queue(findings, vulnerabilities, reachability, matching_scan)
-        _render_inventory(dependencies, matching_scan)
     elif active_section == "intelligence":
         _render_analytics(findings, vulnerabilities, matching_scan)
+        if matching_scan:
+            _render_resolution_summary(dependencies, coverage, detailed=True)
+        _render_inventory(dependencies, matching_scan, coverage)
+        _render_exposure(data, matching_scan)
         _render_remediation_compatibility(data if matching_scan else {})
     elif active_section == "reports":
         _render_reports(findings if matching_scan else [], matching_scan, reachability if matching_scan else [])
+        _render_inventory_report(dependencies, coverage, matching_scan)
+        _render_exposure_report(data, matching_scan)
 
 
 if __name__ == "__main__":
